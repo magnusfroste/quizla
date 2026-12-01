@@ -1,0 +1,12 @@
+{
+  "name": "Quizla – Snap. Quiz. Ace.",
+  "short_name": "Quizla",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FBF7EF",
+  "theme_color": "#FF6A3D",
+  "lang": "sv",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
