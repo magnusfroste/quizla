@@ -72,7 +72,7 @@ export async function collection(ctx, cid) {
         h('div', { class: 'badge-icon big orange pulse' }, icon(mode === 'uploading' ? 'camera' : 'sparkles')),
         h('h2', { class: 'mono' }, note),
         h('div', { class: `bar${share === null ? ' endless' : ''}` }, h('i', { style: { width: `${Math.round((share === null ? 0.35 : share) * 100)}%` } })),
-        mode === 'writing' && h('p', { class: 'muted small' }, 'En lärare med tjugo års vana tänker efter. Det kan ta upp till en minut.'),
+        mode === 'writing' && h('p', { class: 'muted small' }, 'En lärare med tjugo års vana tänker efter. Det kan ta någon minut – du kan lämna sidan under tiden.'),
       ]);
       return;
     }
@@ -103,7 +103,7 @@ export async function collection(ctx, cid) {
       h('div', { class: 'row' }, h('div', { class: 'badge-icon big orange' }, icon('bolt', 'fill')),
         h('div', { class: 'grow' }, h('h2', {}, data.quizzes.length ? 'Dags för ett nytt quiz?' : 'Redo för quiz!'),
           h('p', { class: 'muted small' }, data.quizzes.length ? 'Nya frågor, nya vinklar på samma sidor.' : `${p.analyzed} ${p.analyzed === 1 ? 'sida är läst' : 'sidor är lästa'}. Nu gör vi frågor av dem.`))),
-      h('button', { class: `btn ${full ? '' : 'primary'} big wide`, type: 'button', onclick: write }, icon('sparkles'), 'Skapa quiz'),
+      h('button', { class: `btn ${full ? '' : 'primary'} big wide`, type: 'button', onclick: () => write() }, icon('sparkles'), 'Skapa quiz'),
     ]);
   }
 
@@ -285,22 +285,41 @@ export async function collection(ctx, cid) {
     if (!data.progress.remaining && !data.progress.failed && data.progress.analyzed) toast('Klart! Alla sidor är lästa.', 'win');
   }
 
-  async function write() {
+  async function write(resume = false) {
     if (mode !== 'idle') return;
     mode = 'writing';
     note = 'Skriver frågor…';
     drawStep();
     try {
-      const r = await api(`/collections/${cid}/quizzes`, {});
+      const r = resume ? { writing: true } : await api(`/collections/${cid}/quizzes`, {});
       if (ctx.signal.aborted) return;
-      go(`/quiz/${r.quiz.id}`);
-      return;
+      const quiz = r.quiz || await waitForQuiz();
+      if (ctx.signal.aborted) return;
+      if (quiz) { go(`/quiz/${quiz.id}`); return; }
     } catch (e) {
       if (ctx.signal.aborted) return;
       oops(e);
     }
     mode = 'idle';
+    await reload();
+  }
+
+  // The quiz is written in the background; ask every few seconds until it is there (or failed).
+  async function waitForQuiz() {
+    note = 'Skriver frågor…';
     drawStep();
+    const until = Date.now() + 6 * 60 * 1000;
+    while (Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 3000));
+      if (ctx.signal.aborted) return null;
+      let d;
+      try { d = await api(`/collections/${cid}`); } catch (e) { continue; }   // a short gap in the network: ask again
+      const w = d.writing;
+      if (w && w.status === 'done' && w.quiz) return w.quiz;
+      if (w && w.status === 'failed') { data = d; throw Object.assign(new Error(w.error), { status: 502 }); }
+      if (!w) { data = d; return null; }
+    }
+    throw new Error('Quizet tar ovanligt lång tid. Titta in igen om en stund – det dyker upp här när det är klart.');
   }
 
   async function reload() {
@@ -319,5 +338,6 @@ export async function collection(ctx, cid) {
     drawPages();
   }
   drawAll();
+  if (data.writing && data.writing.status === 'writing') write(true);   // opened while a quiz is being written
   return add(h('div', { class: 'stack roomy' }), [head, demo, stepBox, shortcuts, quizBox, h('section', { class: 'stack' }, pagesHead, grid), cameraInput, libraryInput]);
 }

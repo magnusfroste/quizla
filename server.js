@@ -344,6 +344,7 @@ app.get('/api/collections/:id', { auth: true }, (req) => {
     quizzes: quizzes.map((q) => ({ ...quizCard(q, req.user.id), ...ownerExtras(q) })),
     progress: progress(c.id),
     hard: hardQuestions(req.user.id, c.id).length,
+    writing: writingState(c.id),
     limits: LIMITS,
     ai: { configured: ai.configured() },
   };
@@ -538,61 +539,98 @@ function cleanQuestions(list) {
   return out;
 }
 
-const writing = new Set();          // collections with a quiz being written – a double tap must not make two
+// Writing a quiz takes the AI 20–90 seconds, sometimes more. It runs in the background: the
+// request waits a while and then answers "still writing"; the page asks the collection until
+// the quiz is there. So a slow answer, a closed phone or a proxy's timeout never loses a quiz.
+const writing = new Map();          // collection id -> { status: 'writing' | 'done' | 'failed', quiz, error, at }
+const WAIT_MS = 20000;              // how long the request itself waits before it says "still writing"
+
+function writingState(cid) {
+  const w = writing.get(cid);
+  if (!w) return null;
+  if (w.status !== 'writing' && Date.now() - w.at > 5 * 60 * 1000) { writing.delete(cid); return null; }
+  return { status: w.status, quiz: w.quiz || null, error: w.error || null, since: new Date(w.at).toISOString() };
+}
+
+async function quizFromAi(c, rows, existing, short) {
+  const earlier = db.prepare(`SELECT q.question_text, q.topic FROM questions q JOIN quizzes z ON z.id = q.quiz_id
+                              WHERE z.collection_id = ? ORDER BY z.id DESC, q.order_index`).all(c.id);
+  let user = quizUserMessage(c, rows.map((p) => pageOut(p, true)), earlier);
+  if (short) user += '\n\nThis time write exactly 6 questions, with short explanations.';
+  return ai.json({
+    system: quizSystemPrompt(existing), user,
+    maxTokens: short ? 5000 : 12000, temperature: 0.6, timeoutMs: short ? 120000 : 150000,
+  });
+}
+
+async function writeQuiz(c, userId, existing, rows) {
+  const demo = !ai.configured();
+  let data;
+  if (demo) {
+    await new Promise((r) => setTimeout(r, 300));
+    data = demoQuiz(existing);
+  } else {
+    try {
+      data = await quizFromAi(c, rows, existing, false);
+      if (cleanQuestions(data.questions).length < 3) throw new HttpError(502, 'bad quiz', { code: 'ai_bad_quiz' });
+    } catch (e) {
+      // Slow, unreachable or an unreadable answer: one more try, asking for less.
+      if (e instanceof HttpError && (e.status === 429 || e.status === 403)) throw e;
+      console.error(`quiz: first try failed (${e.message}), trying a short quiz`);
+      data = await quizFromAi(c, rows, existing, true);
+    }
+  }
+  const questions = cleanQuestions(data.questions);
+  if (questions.length < 3) throw new HttpError(502, 'Det blev inget bra quiz den här gången. Försök igen!', { code: 'ai_bad_quiz' });
+  const slug = random(9);
+  const title = line(data.title, 80) || `${c.title} – quiz ${existing + 1}`;
+  tx(() => {
+    const quizId = Number(db.prepare(`INSERT INTO quizzes (slug, collection_id, user_id, title, description, demo, teaching_reasoning, content_analysis, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(slug, c.id, userId, title, line(data.description, 300), demo ? 1 : 0,
+      line(data.teaching_reasoning, 1500), JSON.stringify(data.content_analysis && typeof data.content_analysis === 'object' ? data.content_analysis : {}).slice(0, 4000),
+      now()).lastInsertRowid);
+    const insert = db.prepare(`INSERT INTO questions (quiz_id, order_index, question_text, options, correct_id, explanation, difficulty,
+      bloom_level, question_type, topic, exam_likelihood, exam_tip, page_references, misconception) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    questions.forEach((q, i) => {
+      const ids = new Set();
+      while (ids.size < 1 + q.wrong.length) ids.add(crypto.randomBytes(4).toString('hex'));
+      const [correctId, ...wrongIds] = [...ids];
+      const options = [{ id: correctId, text: q.correct }, ...q.wrong.map((text, k) => ({ id: wrongIds[k], text }))]
+        .sort((a, b) => (a.id < b.id ? -1 : 1));
+      insert.run(quizId, i, q.question, JSON.stringify(options), correctId, q.explanation, q.difficulty, q.bloom_level,
+        q.question_type, q.topic, q.exam_likelihood, q.exam_tip, JSON.stringify(q.page_references), q.misconception);
+    });
+    db.prepare('UPDATE collections SET updated_at = ? WHERE id = ?').run(now(), c.id);
+  });
+  return { id: slug, title, questions: questions.length, demo };
+}
 
 app.post('/api/collections/:id/quizzes', { auth: true }, async (req) => {
   const c = ownCollection(req);
+  const now0 = writing.get(c.id);
+  if (now0 && now0.status === 'writing') return { writing: true };   // a double tap, or the page asking again
   const existing = count('SELECT COUNT(*) AS n FROM quizzes WHERE collection_id = ?', c.id);
   if (existing >= LIMITS.quizzes) {
     throw new HttpError(403, `Samlingen har redan ${LIMITS.quizzes} quiz. Ta bort ett gammalt, eller öva på det svåra!`, { code: 'limit' });
   }
   const rows = db.prepare("SELECT * FROM pages WHERE collection_id = ? AND status = 'analyzed' ORDER BY page_number").all(c.id);
   if (!rows.length) throw new HttpError(400, 'Låt Quizla läsa minst en sida först.');
-  if (writing.has(c.id)) throw new HttpError(409, 'Ett quiz skrivs redan – det är strax klart.');
   limit(`quiz:${req.user.id}`, 10, 600, 'Du har skapat många quiz på kort tid. Gör ett av dem först!');
-  writing.add(c.id);
-  try {
-    const demo = !ai.configured();
-    let data;
-    if (demo) {
-      await new Promise((r) => setTimeout(r, 300));
-      data = demoQuiz(existing);
-    } else {
-      const earlier = db.prepare(`SELECT q.question_text, q.topic FROM questions q JOIN quizzes z ON z.id = q.quiz_id
-                                  WHERE z.collection_id = ? ORDER BY z.id DESC, q.order_index`).all(c.id);
-      ai.spend(req.user.id);
-      data = await ai.json({
-        system: quizSystemPrompt(existing),
-        user: quizUserMessage(c, rows.map((p) => pageOut(p, true)), earlier),
-        maxTokens: 12000, temperature: 0.6,
-      });
-    }
-    const questions = cleanQuestions(data.questions);
-    if (questions.length < 3) throw new HttpError(502, 'Det blev inget bra quiz den här gången. Försök igen!', { code: 'ai_bad_quiz' });
-    const slug = random(9);
-    const title = line(data.title, 80) || `${c.title} – quiz ${existing + 1}`;
-    tx(() => {
-      const quizId = Number(db.prepare(`INSERT INTO quizzes (slug, collection_id, user_id, title, description, demo, teaching_reasoning, content_analysis, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(slug, c.id, req.user.id, title, line(data.description, 300), demo ? 1 : 0,
-        line(data.teaching_reasoning, 1500), JSON.stringify(data.content_analysis && typeof data.content_analysis === 'object' ? data.content_analysis : {}).slice(0, 4000),
-        now()).lastInsertRowid);
-      const insert = db.prepare(`INSERT INTO questions (quiz_id, order_index, question_text, options, correct_id, explanation, difficulty,
-        bloom_level, question_type, topic, exam_likelihood, exam_tip, page_references, misconception) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      questions.forEach((q, i) => {
-        const ids = new Set();
-        while (ids.size < 1 + q.wrong.length) ids.add(crypto.randomBytes(4).toString('hex'));
-        const [correctId, ...wrongIds] = [...ids];
-        const options = [{ id: correctId, text: q.correct }, ...q.wrong.map((text, k) => ({ id: wrongIds[k], text }))]
-          .sort((a, b) => (a.id < b.id ? -1 : 1));
-        insert.run(quizId, i, q.question, JSON.stringify(options), correctId, q.explanation, q.difficulty, q.bloom_level,
-          q.question_type, q.topic, q.exam_likelihood, q.exam_tip, JSON.stringify(q.page_references), q.misconception);
-      });
-      db.prepare('UPDATE collections SET updated_at = ? WHERE id = ?').run(now(), c.id);
+  if (ai.configured()) ai.spend(req.user.id);   // the day's allowance answers at once, before anything starts
+  const job = { status: 'writing', at: Date.now() };
+  writing.set(c.id, job);
+  const done = writeQuiz(c, req.user.id, existing, rows).then(
+    (quiz) => { Object.assign(job, { status: 'done', quiz, at: Date.now() }); return quiz; },
+    (e) => {
+      console.error(`quiz: failed for collection ${c.id}: ${e.message}`);
+      const error = e instanceof HttpError && e.status !== 500 ? e.message : 'Det gick inte att skriva quizet just nu. Försök igen om en stund.';
+      Object.assign(job, { status: 'failed', error, at: Date.now() });
+      return null;
     });
-    return { quiz: { id: slug, title, questions: questions.length, demo } };
-  } finally {
-    writing.delete(c.id);
-  }
+  const quiz = await Promise.race([done, new Promise((r) => setTimeout(() => r(undefined), WAIT_MS))]);
+  if (quiz === undefined) return { writing: true };
+  if (!quiz) throw new HttpError(502, job.error, { code: 'ai_failed' });
+  return { quiz };
 });
 
 // ---------------------------------------------------------------- quizzes: open, share, delete
