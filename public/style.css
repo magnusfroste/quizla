@@ -104,7 +104,7 @@ button { cursor: pointer; touch-action: manipulation; }
 .boot { min-height: 100dvh; display: grid; place-items: center; }
 .boot svg { animation: pop .5s ease both; }
 .top {
-  position: sticky; top: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  position: sticky; top: 0; z-index: 5; display: flex; min-height: 84px; align-items: center; justify-content: space-between; gap: 12px;
   padding: 10px 16px; padding-top: max(10px, env(safe-area-inset-top)); background: var(--bg); border-bottom: 1px solid transparent;
 }
 .brand { display: flex; align-items: center; gap: 10px; min-height: 44px; margin-left: 68px; }   /* skolappar's Kotten button owns the top-left 80×80 px */
