@@ -151,7 +151,8 @@ function authScreen(message) {
       h('div', { class: 'steps', 'aria-label': 'Fota dina sidor, få ett quiz, briljera på provet' },
         step('camera', 'Fota', 'orange'), icon('right', 'step-arrow'), step('sparkles', 'Quizza', 'blue'), icon('right', 'step-arrow'), step('trophy', 'Briljera', 'ink'))),
     h('div', { class: 'card auth-card' }, message && h('p', { class: 'note' }, icon('info'), h('span', {}, message)), form),
-    state.wantAuth && h('button', { class: 'link-btn', type: 'button', onclick: () => { state.wantAuth = false; render(); } }, 'Tillbaka till quizet'));
+    state.wantAuth && h('button', { class: 'link-btn', type: 'button', onclick: () => { state.wantAuth = false; render(); } }, 'Tillbaka till quizet'),
+    h('p', { class: 'hint center-text' }, h('a', { href: 'https://www.skolappar.org/app/quizla', style: { 'text-decoration': 'underline' } }, 'Mer om appen på Skolappar')));
 }
 
 // ---------------------------------------------------------------- start
